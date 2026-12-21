@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+.ipynb_checkpoints/
+
+# Recordings, labels, results and trained models stay out of git:
+# they are big and change often. Keep them in footstep/data/ (ignored)
+# or anywhere outside the repo, and back them up separately.
+data/
+denoised/
+models/
+*.csv
+*.npz
+*.npy
+*.joblib
+*.pkl
+*.png
