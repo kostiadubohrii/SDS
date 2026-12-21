@@ -1,5 +1,7 @@
 /*
- * geolog.c - log one SM-24 geophone (ADS1256) to CSV files on a microSD card
+ * geolog.c - log one SM-24 geophone to CSV files on a microSD card
+ * ADC: ADS1115 (16-bit, I2C, DFRobot DFR0553 board) or ADS1256 (24-bit, SPI),
+ * chosen by GEO_ADC in geolog.h.
  *
  * WHAT IT DOES
  *   - Every power-on or reset starts a new SESSION. Files go in the folder
@@ -20,40 +22,55 @@
  *     carries on in a new part of the same session.
  *   - Status messages (lines starting '#') go to the laptop through the
  *     ST-LINK serial port. With UART_MIRROR 1 every sample is sent too, in the
- *     same ">adc:" format as before, so plot_geophone.py still shows it live.
+ *     same ">adc:" format as before. live_view.py plots it, in microvolts:
+ *     it reads the "# adc=... rate=... uv_per_code=..." line the logger sends.
+ *   - With LIVE_WITHOUT_CARD 1 the samples stream to the laptop from power-on,
+ *     card or no card. The file still starts at sample 0 when the card starts.
  *   - Optional LED: give any free GPIO_Output pin the user label LOG_LED.
  *     Slow blink = logging, fast blink = problem, steady = stopped, safe to unplug.
  *
- * CSV FORMAT (one row per sample, 1000 rows per second)
+ * CSV FORMAT (one row per sample; 500 rows/s with the ADS1115, 1000 with the ADS1256)
  *     sample,code,microvolts
  *     # settings ...                    <- comment lines start with '#'
- *     0,-1532,-14.267
+ *     0,-196,-1531.250
  *   sample     = sample number since logging started. A jump means samples were lost.
- *   code       = raw 24-bit ADC value
- *   microvolts = geophone voltage = code * (2 * VREF / gain) / 8388607
- *   Same columns as plot_geophone.py --csv, so envelope_spectrum.py --csv works.
+ *   code       = raw ADC value (16-bit ADS1115, 24-bit ADS1256)
+ *   microvolts = geophone voltage
+ *                ADS1115: code * 256000 / 32768       (7.8125 uV per code, +-256 mV)
+ *                ADS1256: code * (2 * VREF / gain) / 8388607
+ *   The header line says "... N samples/s"; steplib.py reads the rate from it.
  *
  * HOW SAMPLES FLOW
- *   DRDY interrupt every 1 ms -> read ADS1256 -> ring buffer (4 s deep)
+ *   ADS1115: TIM3 interrupt every 2 ms -> I2C (interrupt-driven) reads the
+ *            last conversion and starts the next -> ring buffer (8 s deep)
+ *   ADS1256: DRDY interrupt every 1 ms -> read over SPI -> ring buffer (4 s deep)
  *   main loop -> CSV text -> 8 KB blocks -> f_write
  *   The ring buffer rides out the pauses (up to a few hundred ms) while the
  *   card is busy, so no samples are lost while writing.
  *
- * CUBEMX CHANGES NEEDED (on top of SPI1/ADS1256 and SPI2/SD already set up)
+ * CUBEMX CHANGES FOR THE ADS1115 (SPI2/SD, USART2 and FATFS stay as they are)
+ *   1. Connectivity > I2C1: mode I2C. In the Pinout view click PB8 -> I2C1_SCL
+ *      and PB9 -> I2C1_SDA (Arduino D15/D14; the default PB6/PB7 is the wrong pair).
+ *      Parameter Settings: I2C Speed Mode = Fast Mode (400 kHz).
+ *      NVIC Settings: tick "I2C1 event interrupt" and "I2C1 error interrupt".
+ *   2. Timers > TIM3: Clock Source = Internal Clock. NVIC Settings: tick
+ *      "TIM3 global interrupt". Leave prescaler/period: the code sets them.
+ *   3. The ADS1256 SPI1 and DRDY settings can stay; they are not used.
+ * CUBEMX CHANGES FOR THE ADS1256 (on top of SPI1/ADS1256 and SPI2/SD)
  *   1. ADS_DRDY pin: change GPIO_Input to GPIO_EXTIx (x = the pin number),
  *      GPIO mode "External Interrupt Mode with Falling edge trigger detection".
  *      NVIC tab: tick "EXTI line[...] interrupt".
- *   2. Project Manager > Linker Settings: Minimum Stack Size 0x1000.
- *   3. FATFS: User-defined, USE_LFN = static buffer on the BSS (done), and
- *      paste user_diskio_snippet.c into user_diskio.c.
- *   4. USART2 baud rate 921600 (as before).
- *   5. Optional card detect: PB1 (Pmod pin 9) as GPIO_Input, Pull-up,
- *      user label SD_CD. Then the logger skips an empty slot and stops
- *      writing the moment the card is pulled out.
+ * BOTH
+ *   - Project Manager > Linker Settings: Minimum Stack Size 0x1000.
+ *   - FATFS: User-defined, USE_LFN = static buffer on the BSS (done), and
+ *     paste user_diskio_snippet.c into user_diskio.c.
+ *   - USART2 baud rate 921600 (as before).
+ *   - Optional card detect: PB1 (Pmod pin 9) as GPIO_Input, Pull-up,
+ *     user label SD_CD. Then the logger skips an empty slot and stops
+ *     writing the moment the card is pulled out.
  *   Format the card as FAT32 (64 GB cards come as exFAT: use Rufus or guiformat).
  */
 #include "geolog.h"
-#include "ads1256.h"
 #include "fatfs.h"
 #include "sd_spi.h"
 #include <stdarg.h>
@@ -61,6 +78,22 @@
 #include <string.h>
 
 /* ======================= settings ======================= */
+#if GEO_ADC == GEO_ADC_ADS1115
+#include "ads1115.h"
+#define GEO_ADC_NAME     "ADS1115"
+#define GEO_MUX          ADS1115_MUX_0_1  /* geophone on A0(+) / A1(-)            */
+#define GEO_INPUTS_TEXT  "A0-A1"          /* for the file header                 */
+#define GEO_PGA          ADS1115_PGA_256  /* +-256 mV full scale                 */
+#define GEO_FSR_MV       256u             /* must match GEO_PGA                  */
+#define GEO_DR           ADS1115_DR_860   /* each conversion ~1.2 ms             */
+#define GEO_RATE_SPS     500u             /* timer rate. Lowered by itself if the  */
+                                          /* I2C is too slow for it (start-up msg) */
+#define GEO_TIM_CALLBACK 1                /* 1 = this file has HAL_TIM_PeriodElapsedCallback */
+#define GEO_NV_NUM       ((int64_t)GEO_FSR_MV * 1000000)  /* full scale in nV */
+#define GEO_NV_DEN       32768
+#else
+#include "ads1256.h"
+#define GEO_ADC_NAME     "ADS1256"
 #define GEO_MUX          ADS_MUX(0, 1)  /* geophone on AIN0(+) / AIN1(-)          */
 #define GEO_INPUTS_TEXT  "AIN0-AIN1"    /* for the file header                   */
 #define GEO_PGA          ADS_PGA_64
@@ -69,7 +102,11 @@
 #define GEO_RATE_SPS     1000u          /* must match GEO_DRATE                  */
 #define GEO_BUFFER_ON    1              /* 1 needs AIN1 biased at about 1.65 V   */
 #define GEO_VREF_MV      2500u
+#define GEO_NV_NUM       ((int64_t)(2ull * GEO_VREF_MV * 1000000ull / GEO_GAIN))  /* 78 125 000 nV */
+#define GEO_NV_DEN       8388607
+#endif
 #define GEO_SENS_TEXT    "20.9"         /* SM-24 with 1 kOhm shunt, V/(m/s)      */
+#define LIVE_WITHOUT_CARD 1             /* 1 = stream to the laptop even with no card */
 
 #define LOG_DIR          "GEOLOG"
 #define PART_SECONDS     3600u          /* new file every hour                   */
@@ -88,9 +125,6 @@
 #define TXT_N            8192u          /* bytes per f_write                     */
 /* ======================================================== */
 
-#define PART_ROWS   ((uint32_t)PART_SECONDS * GEO_RATE_SPS)
-#define NV_FULL     (2ull * GEO_VREF_MV * 1000000ull / GEO_GAIN)  /* full scale in nV: 78 125 000 */
-
 #if (RING_N & (RING_N - 1u)) != 0
 #error "RING_N must be a power of 2"
 #endif
@@ -107,13 +141,18 @@ static sample_t          ring[RING_N];
 static volatile uint32_t r_head;      /* written only by the interrupt */
 static volatile uint32_t r_tail;      /* written only by the main loop */
 static volatile uint32_t g_index;     /* samples taken */
-static volatile uint32_t g_dropped;   /* samples lost because the ring was full */
-static volatile uint8_t  g_armed;     /* 1 = interrupt reads the ADC */
+static volatile uint32_t g_dropped;   /* samples lost (ring full, or missed by the ADC) */
+static volatile uint8_t  g_armed;     /* 1 = samples go into the ring */
 
 /* ---- main loop only ---- */
 typedef enum { ST_NO_ADC, ST_WAIT_CARD, ST_RUN, ST_STOPPED } state_t;
 
 static state_t  state = ST_NO_ADC;
+static uint32_t g_rate = GEO_RATE_SPS;  /* samples/s actually used */
+static int      logging_started;      /* 1 once the first file has been opened */
+#if GEO_ADC == GEO_ADC_ADS1115
+static TIM_HandleTypeDef *g_tim;
+#endif
 static char     txt[TXT_N];
 static uint32_t txt_len;
 static int      file_open;
@@ -170,7 +209,7 @@ static char *put_i32(char *p, int32_t v)
 /* microvolts with 3 decimals (nanovolt steps), from the raw code */
 static char *put_uv(char *p, int32_t code)
 {
-    int64_t nv = ((int64_t)code * (int64_t)NV_FULL) / 8388607;
+    int64_t nv = ((int64_t)code * GEO_NV_NUM) / GEO_NV_DEN;
     if (nv < 0) { *p++ = '-'; nv = -nv; }
     p = put_u32(p, (uint32_t)(nv / 1000));
     uint32_t f = (uint32_t)(nv % 1000);
@@ -181,12 +220,23 @@ static char *put_uv(char *p, int32_t code)
     return p;
 }
 
-/* ---------------- interrupt: one sample every 1 ms ---------------- */
+/* "# adc=ADS1115 rate=500 uv_per_code=7.812500" - live_view.py reads this line */
+static void adc_line(void)
+{
+    uint64_t pv = (uint64_t)GEO_NV_NUM * 1000u / (uint64_t)GEO_NV_DEN;   /* picovolts per code */
+    msg("# adc=%s rate=%lu uv_per_code=%lu.%06lu\r\n", GEO_ADC_NAME, (unsigned long)g_rate,
+        (unsigned long)(pv / 1000000u), (unsigned long)(pv % 1000000u));
+}
 
-void Logger_OnDrdy(void)
+/* ---------------- interrupt: one sample per period ---------------- */
+
+void Logger_OnSample(int32_t code, uint32_t skipped)
 {
     if (!g_armed) return;
-    int32_t code = ADS1256_ReadSample();     /* DRDY is already low: reads at once */
+    if (skipped) {                           /* the ADC missed some: keep the count right */
+        g_index += skipped;
+        g_dropped += skipped;
+    }
     uint32_t h = r_head;
     if (h - r_tail < RING_N) {
         sample_t *s = &ring[h & (RING_N - 1u)];
@@ -200,12 +250,38 @@ void Logger_OnDrdy(void)
     g_index++;
 }
 
+#if GEO_ADC == GEO_ADC_ADS1115
+
+void Logger_OnTimer(TIM_HandleTypeDef *htim)
+{
+    if (g_tim && htim->Instance == g_tim->Instance) {
+        ADS1115_OnTick();
+    }
+}
+
+#if GEO_TIM_CALLBACK
+void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
+{
+    Logger_OnTimer(htim);
+}
+#endif
+
+#else
+
+void Logger_OnDrdy(void)
+{
+    if (!g_armed) return;
+    Logger_OnSample(ADS1256_ReadSample(), 0);   /* DRDY is already low: reads at once */
+}
+
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
     if (GPIO_Pin == ADS_DRDY_Pin) {
         Logger_OnDrdy();
     }
 }
+
+#endif
 
 /* ---------------- text buffer -> card ---------------- */
 
@@ -268,7 +344,7 @@ static uint32_t next_session(void)
 static int open_part(void)
 {
     FRESULT r;
-    char h[320];
+    char h[512];
     int n;
 
     for (;;) {
@@ -291,14 +367,26 @@ static int open_part(void)
     part_rows = 0;
     txt_len = 0;
 
+#if GEO_ADC == GEO_ADC_ADS1115
+    n = snprintf(h, sizeof h,
+        "sample,code,microvolts\n"
+        "# SM-24 geophone, ADS1115 %s, +-%lu mV, %lu samples/s (one single-shot conversion per sample, 860 SPS setting), I2C 0x%02X\n"
+        "# session %lu, part %lu (new part every %lu s). sample = count since logging started; a jump = lost samples\n"
+        "# microvolts = code * %lu000 / 32768. Ground velocity (m/s) = volts / " GEO_SENS_TEXT "\n",
+        GEO_INPUTS_TEXT, (unsigned long)GEO_FSR_MV, (unsigned long)g_rate,
+        (unsigned)ADS1115_GetInfo()->addr,
+        (unsigned long)session, (unsigned long)part, (unsigned long)PART_SECONDS,
+        (unsigned long)GEO_FSR_MV);
+#else
     n = snprintf(h, sizeof h,
         "sample,code,microvolts\n"
         "# SM-24 geophone, ADS1256 %s, gain %lu, %lu samples/s, input buffer %s, VREF %lu mV\n"
         "# session %lu, part %lu (new part every %lu s). sample = count since logging started; a jump = lost samples\n"
         "# microvolts = code * 2*VREF/gain / 8388607. Ground velocity (m/s) = volts / " GEO_SENS_TEXT "\n",
-        GEO_INPUTS_TEXT, (unsigned long)GEO_GAIN, (unsigned long)GEO_RATE_SPS,
+        GEO_INPUTS_TEXT, (unsigned long)GEO_GAIN, (unsigned long)g_rate,
         GEO_BUFFER_ON ? "on" : "off", (unsigned long)GEO_VREF_MV,
         (unsigned long)session, (unsigned long)part, (unsigned long)PART_SECONDS);
+#endif
     if (n < 0 || n >= (int)sizeof h) n = 0;
 
     if (txt_put(h, (uint32_t)n) != FR_OK || txt_flush() != FR_OK || f_sync(&USERFile) != FR_OK) {
@@ -368,6 +456,32 @@ static int start_card(void)
 
 /* ---------------- main-loop work ---------------- */
 
+/* one sample to the laptop as ">adc:<code>" */
+static void mirror(int32_t code)
+{
+#if UART_MIRROR
+    char m[20] = ">adc:";
+    char *q = put_i32(m + 5, code);
+    *q++ = '\n';
+    HAL_UART_Transmit(&LOG_UART, (uint8_t *)m, (uint16_t)(q - m), 5);
+#else
+    (void)code;
+#endif
+}
+
+/* Before the first file: samples only go to the laptop. */
+static void live_drain(void)
+{
+    uint32_t h = r_head;
+    __DMB();
+    while (r_tail != h) {
+        sample_t s = ring[r_tail & (RING_N - 1u)];
+        __DMB();
+        r_tail = r_tail + 1u;
+        mirror(s.code);
+    }
+}
+
 /* Move samples from the ring buffer into the file. */
 static FRESULT drain(void)
 {
@@ -392,13 +506,8 @@ static FRESULT drain(void)
         FRESULT r = txt_put(line, (uint32_t)(p - line));
         if (r != FR_OK) return r;
 
-#if UART_MIRROR
-        char m[20] = ">adc:";
-        char *q = put_i32(m + 5, s.code);
-        *q++ = '\n';
-        HAL_UART_Transmit(&LOG_UART, (uint8_t *)m, (uint16_t)(q - m), 5);
-#endif
-        if (++part_rows >= PART_ROWS) {
+        mirror(s.code);
+        if (++part_rows >= (uint32_t)PART_SECONDS * g_rate) {
             r = next_part();
             if (r != FR_OK) return r;
         }
@@ -473,7 +582,155 @@ static void led_update(uint32_t now)
 #endif
 }
 
-/* ---------------- public ---------------- */
+/* ---------------- start-up ---------------- */
+
+/* The ADC works: wait for the card (and stream to the laptop meanwhile). */
+static void adc_ready(void)
+{
+#ifdef SD_CD_Pin
+    msg("# card-detect pin reads %d -> %s\r\n",
+        (int)HAL_GPIO_ReadPin(SD_CD_GPIO_Port, SD_CD_Pin),
+        card_present() ? "card in" : "slot empty");
+#endif
+    state = ST_WAIT_CARD;
+    t_retry = HAL_GetTick() - RETRY_MS;       /* try the card straight away */
+    t_status = HAL_GetTick();
+#if LIVE_WITHOUT_CARD
+    r_head = r_tail = 0;
+    g_armed = 1;
+#endif
+}
+
+#if GEO_ADC == GEO_ADC_ADS1115
+
+/* The timer's input clock: PCLK, or 2 x PCLK when the APB divider is not 1. */
+static uint32_t tim_clock_hz(TIM_HandleTypeDef *htim)
+{
+    int apb2 = (htim->Instance == TIM1)
+#ifdef TIM8
+            || (htim->Instance == TIM8)
+#endif
+#ifdef TIM9
+            || (htim->Instance == TIM9)
+#endif
+#ifdef TIM10
+            || (htim->Instance == TIM10)
+#endif
+#ifdef TIM11
+            || (htim->Instance == TIM11)
+#endif
+            ;
+    uint32_t pclk = apb2 ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
+    uint32_t ppre = apb2 ? ((RCC->CFGR & RCC_CFGR_PPRE2) >> RCC_CFGR_PPRE2_Pos)
+                         : ((RCC->CFGR & RCC_CFGR_PPRE1) >> RCC_CFGR_PPRE1_Pos);
+    uint32_t div = (ppre < 4u) ? 1u : (2u << (ppre - 4u));   /* 0xx = 1, 100 = 2, 101 = 4 ... */
+#ifdef RCC_DCKCFGR_TIMPRE
+    if (RCC->DCKCFGR & RCC_DCKCFGR_TIMPRE) {
+        return (div <= 4u) ? HAL_RCC_GetHCLKFreq() : 4u * pclk;
+    }
+#endif
+    return (div == 1u) ? pclk : 2u * pclk;
+}
+
+/* Interrupt 'rate' times a second (counter at 1 MHz). */
+static int tick_start(TIM_HandleTypeDef *htim, uint32_t rate)
+{
+    uint32_t psc = tim_clock_hz(htim) / 1000000u - 1u;
+    uint32_t arr = 1000000u / rate - 1u;
+
+    HAL_TIM_Base_Stop_IT(htim);
+    __HAL_TIM_SET_PRESCALER(htim, psc);
+    __HAL_TIM_SET_AUTORELOAD(htim, arr);
+    __HAL_TIM_SET_COUNTER(htim, 0);
+    htim->Init.Prescaler = psc;
+    htim->Instance->EGR = TIM_EGR_UG;           /* load the new prescaler now */
+    __HAL_TIM_CLEAR_FLAG(htim, TIM_FLAG_UPDATE);
+    return HAL_TIM_Base_Start_IT(htim) == HAL_OK;
+}
+
+/* GEO_RATE_SPS if the I2C and the conversion fit in one period, else the next lower rate that fits */
+static uint32_t pick_rate(const ADS1115_Info *in)
+{
+    static const uint16_t rates[] = { 500, 400, 250, 200, 125, 100 };
+    uint32_t need_us = in->xfer_us + in->conv_us + 150u;    /* + margin for other interrupts */
+
+    if (1000000u / GEO_RATE_SPS >= need_us) return GEO_RATE_SPS;
+    for (unsigned i = 0; i < sizeof rates / sizeof rates[0]; i++) {
+        if (rates[i] < GEO_RATE_SPS && 1000000u / rates[i] >= need_us) return rates[i];
+    }
+    return 100u;
+}
+
+void Logger_Init(I2C_HandleTypeDef *ads_i2c, TIM_HandleTypeDef *tick_tim)
+{
+    g_armed = 0;
+    g_tim = tick_tim;
+    int r = ADS1115_Init(ads_i2c, GEO_MUX, GEO_PGA, GEO_DR);
+    const ADS1115_Info *in = ADS1115_GetInfo();
+
+    msg("\r\n# geophone SD logger, ADC = ADS1115 (16-bit, I2C)\r\n");
+    if (!in->pins_ok) {
+        msg("# PB8/PB9 are not set to I2C: in CubeMX click PB8 -> I2C1_SCL and PB9 -> I2C1_SDA\r\n");
+    } else {
+        msg("# I2C lines at start-up: SCL=%u SDA=%u (both should be 1)%s\r\n",
+            (unsigned)in->scl, (unsigned)in->sda,
+            in->freed ? ". SDA was stuck low: clocked it free" : "");
+    }
+    if (ads_i2c->Init.ClockSpeed < 400000u) {
+        msg("# I2C1 runs at %lu Hz: set I2C Speed Mode = Fast Mode (400 kHz) in CubeMX\r\n",
+            (unsigned long)ads_i2c->Init.ClockSpeed);
+    }
+    if (r == ADS1115_NO_ANSWER) {
+        msg("# no ADS1115 answered at 0x48-0x4B. Check: + to 3V3, - to GND, C to PB8 (D15), D to PB9 (D14), then press RESET\r\n");
+        state = ST_NO_ADC;
+        return;
+    }
+    if (r == ADS1115_BAD_CONFIG) {
+        msg("# a chip answered at 0x%02X but its config reads 0x%04X, not 0x%04X: is it an ADS1115?\r\n",
+            (unsigned)in->addr, (unsigned)in->config, (unsigned)in->expect);
+        state = ST_NO_ADC;
+        return;
+    }
+    if (r != ADS1115_OK) {
+        msg("# I2C error talking to the chip at 0x%02X: check the wires, then press RESET\r\n",
+            (unsigned)in->addr);
+        state = ST_NO_ADC;
+        return;
+    }
+
+    g_rate = pick_rate(in);
+    msg("# ADS1115 at 0x%02X, config 0x%04X (expect 0x%04X). One conversion %lu us, I2C %lu us per sample\r\n",
+        (unsigned)in->addr, (unsigned)in->config, (unsigned)in->expect,
+        (unsigned long)in->conv_us, (unsigned long)in->xfer_us);
+    if (g_rate != GEO_RATE_SPS) {
+        msg("# that does not fit %lu samples/s: using %lu\r\n",
+            (unsigned long)GEO_RATE_SPS, (unsigned long)g_rate);
+    }
+
+    ADS1115_Start(Logger_OnSample);
+    if (!tick_start(tick_tim, g_rate)) {
+        msg("# the sample timer did not start: check TIM3 in CubeMX (Clock Source = Internal Clock)\r\n");
+        state = ST_NO_ADC;
+        return;
+    }
+    HAL_Delay(50);                            /* about 25 samples' worth: check they come */
+    if (ADS1115_Ticks() == 0u) {
+        msg("# the timer interrupt is not firing: tick \"TIM3 global interrupt\" (TIM3 > NVIC Settings) in CubeMX\r\n");
+        state = ST_NO_ADC;
+        return;
+    }
+    if (ADS1115_Samples() == 0u) {
+        msg("# no samples arrive: tick \"I2C1 event interrupt\" and \"I2C1 error interrupt\" (I2C1 > NVIC Settings) in CubeMX\r\n");
+        state = ST_NO_ADC;
+        return;
+    }
+    msg("# sampling %s at %lu samples/s, +-%lu mV, 7.8125 uV per code (clips at about 12 mm/s)\r\n",
+        GEO_INPUTS_TEXT, (unsigned long)g_rate, (unsigned long)GEO_FSR_MV);
+    adc_line();
+    adc_ready();
+}
+
+#else
 
 void Logger_Init(SPI_HandleTypeDef *ads_spi)
 {
@@ -488,14 +745,13 @@ void Logger_Init(SPI_HandleTypeDef *ads_spi)
         state = ST_NO_ADC;
         return;
     }
-#ifdef SD_CD_Pin
-    msg("# card-detect pin reads %d -> %s\r\n",
-        (int)HAL_GPIO_ReadPin(SD_CD_GPIO_Port, SD_CD_Pin),
-        card_present() ? "card in" : "slot empty");
-#endif
-    state = ST_WAIT_CARD;
-    t_retry = HAL_GetTick() - RETRY_MS;       /* try the card straight away */
+    adc_line();
+    adc_ready();
 }
+
+#endif
+
+/* ---------------- main loop ---------------- */
 
 void Logger_Task(void)
 {
@@ -503,9 +759,21 @@ void Logger_Task(void)
     FRESULT r;
 
     led_update(now);
+#if GEO_ADC == GEO_ADC_ADS1115
+    if (state != ST_NO_ADC) ADS1115_Service();  /* restarts a stuck I2C bus */
+#endif
 
     switch (state) {
     case ST_WAIT_CARD:
+        if (!logging_started) {
+#if LIVE_WITHOUT_CARD
+            live_drain();                     /* to the laptop only */
+#endif
+            if (now - t_status >= STATUS_MS) {
+                t_status = now;
+                adc_line();
+            }
+        }
         if (now - t_retry < RETRY_MS) break;
         t_retry = now;
         if (!card_present()) {
@@ -515,9 +783,16 @@ void Logger_Task(void)
         if (start_card()) {
             state = ST_RUN;
             t_sync = t_status = now;
-            if (!g_armed) {                   /* first start: begin sampling */
-                r_head = r_tail = 0;
+            if (!logging_started) {           /* first file: count from sample 0 */
+                logging_started = 1;
+                __disable_irq();
+                r_tail = r_head;              /* drop what was only streamed */
+                g_index = 0;
+                g_dropped = 0;
                 g_armed = 1;
+                __enable_irq();
+                idx_hi = 0;
+                idx_last_lo = 0;
             }
         }
         break;
@@ -541,8 +816,15 @@ void Logger_Task(void)
         }
         if (now - t_status >= STATUS_MS) {
             t_status = now;
+#if GEO_ADC == GEO_ADC_ADS1115
+            msg("# %s  rows=%lu  lost=%lu  i2c_errors=%lu\r\n", path,
+                (unsigned long)part_rows, (unsigned long)g_dropped,
+                (unsigned long)ADS1115_Errors());
+#else
             msg("# %s  rows=%lu  lost=%lu\r\n", path,
                 (unsigned long)part_rows, (unsigned long)g_dropped);
+#endif
+            adc_line();
         }
         if (stop_button()) {
             stop_logging("stop button");
