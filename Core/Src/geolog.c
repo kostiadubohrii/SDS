@@ -1,7 +1,7 @@
 /*
- * geolog.c - log one SM-24 geophone to CSV files on a microSD card
- * ADC: ADS1115 (16-bit, I2C, DFRobot DFR0553 board) or ADS1256 (24-bit, SPI),
- * chosen by GEO_ADC in geolog.h.
+ * geolog.c - log SM-24 geophones to CSV files on a microSD card
+ * ADC: ADS1256 (24-bit, SPI) with one or two geophones, or ADS1115 (16-bit, I2C,
+ * DFRobot DFR0553 board) with one. GEO_ADC and GEO_CHANNELS in geolog.h choose.
  *
  * WHAT IT DOES
  *   - Every power-on or reset starts a new SESSION. Files go in the folder
@@ -21,15 +21,16 @@
  *   - If the card fails or is pulled out, it keeps retrying every second and
  *     carries on in a new part of the same session.
  *   - Status messages (lines starting '#') go to the laptop through the
- *     ST-LINK serial port. With UART_MIRROR 1 every sample is sent too, in the
- *     same ">adc:" format as before. live_view.py plots it, in microvolts:
- *     it reads the "# adc=... rate=... uv_per_code=..." line the logger sends.
+ *     ST-LINK serial port. With UART_MIRROR 1 every sample is sent too:
+ *     ">adc:<code>" with one geophone, ">ab:<codeA>,<codeB>" with two.
+ *     live_view.py (one) and live_view2.py (both) plot it in microvolts: they read
+ *     the "# adc=... rate=... uv_per_code=... channels=..." line the logger sends.
  *   - With LIVE_WITHOUT_CARD 1 the samples stream to the laptop from power-on,
  *     card or no card. The file still starts at sample 0 when the card starts.
  *   - Optional LED: give any free GPIO_Output pin the user label LOG_LED.
  *     Slow blink = logging, fast blink = problem, steady = stopped, safe to unplug.
  *
- * CSV FORMAT (one row per sample; 500 rows/s with the ADS1115, 1000 with the ADS1256)
+ * CSV FORMAT, ONE GEOPHONE (one row per sample; 500 rows/s with the ADS1115, 1000 with the ADS1256)
  *     sample,code,microvolts
  *     # settings ...                    <- comment lines start with '#'
  *     0,-196,-1531.250
@@ -40,10 +41,31 @@
  *                ADS1256: code * (2 * VREF / gain) / 8388607
  *   The header line says "... N samples/s"; steplib.py reads the rate from it.
  *
+ * CSV FORMAT, TWO GEOPHONES (ADS1256; one row per pair, about 1030 rows/s)
+ *     sample,codeA,codeB
+ *     # ... 1034.523 samples/s per geophone ... b_delay_us=483.3
+ *     # uv_per_code=0.009313226 ...
+ *     0,-1234,5678
+ *   codeA, codeB = raw ADC codes of geophone A (AIN0-AIN1) and B (AIN2-AIN3).
+ *                  microvolts = code * uv_per_code; steplib.load_csv does that.
+ *   The exact rate is measured at start-up and written in every header.
+ *   B is converted half a sample period after A (b_delay_us), because the one
+ *   ADC takes turns: A, B, A, B ...
+ *   Codes only, no microvolt columns: half the bytes, so the card is written
+ *   (and puts its small pulses on the input) no more often than with one geophone.
+ *
  * HOW SAMPLES FLOW
  *   ADS1115: TIM3 interrupt every 2 ms -> I2C (interrupt-driven) reads the
  *            last conversion and starts the next -> ring buffer (8 s deep)
- *   ADS1256: DRDY interrupt every 1 ms -> read over SPI -> ring buffer (4 s deep)
+ *   ADS1256, one geophone: DRDY interrupt every 1 ms -> read over SPI -> ring buffer (4 s deep)
+ *   ADS1256, two geophones: on each DRDY the interrupt points the ADC at the other
+ *            geophone and restarts it (WREG MUX, SYNC, WAKEUP), then reads the
+ *            conversion that just finished (datasheet "Cycling the ADS1256 Input
+ *            Multiplexer"). One conversion = the ADC's settling time at DRATE 3750
+ *            (about 0.44 ms, set by its crystal) + the SPI commands (about 0.04 ms
+ *            at 1.3 MHz), so about 1030 A+B pairs per second -> ring buffer (4 s deep).
+ *            At start-up the CPU clock is timed against the ADC crystal and the
+ *            rate is measured with it, so the headers give the rate to about 0.01 %.
  *   main loop -> CSV text -> 8 KB blocks -> f_write
  *   The ring buffer rides out the pauses (up to a few hundred ms) while the
  *   card is busy, so no samples are lost while writing.
@@ -60,6 +82,10 @@
  *   1. ADS_DRDY pin: change GPIO_Input to GPIO_EXTIx (x = the pin number),
  *      GPIO mode "External Interrupt Mode with Falling edge trigger detection".
  *      NVIC tab: tick "EXTI line[...] interrupt".
+ *   2. SPI1 Prescaler 64 (1.3125 MBits/s; the ADS1256 allows up to 1.92). Slower
+ *      works too, but with two geophones it lowers the sample rate.
+ *   3. Two geophones need nothing more in CubeMX. Wiring: geophone B + to AIN2,
+ *      - to AIN3, its own 1 kOhm shunt, AIN3 biased at 1.65 V like AIN1.
  * BOTH
  *   - Project Manager > Linker Settings: Minimum Stack Size 0x1000.
  *   - FATFS: User-defined, USE_LFN = static buffer on the BSS (done), and
@@ -94,16 +120,31 @@
 #else
 #include "ads1256.h"
 #define GEO_ADC_NAME     "ADS1256"
-#define GEO_MUX          ADS_MUX(0, 1)  /* geophone on AIN0(+) / AIN1(-)          */
-#define GEO_INPUTS_TEXT  "AIN0-AIN1"    /* for the file header                   */
 #define GEO_PGA          ADS_PGA_64
 #define GEO_GAIN         64u            /* must match GEO_PGA                    */
-#define GEO_DRATE        ADS_DR_1000
-#define GEO_RATE_SPS     1000u          /* must match GEO_DRATE                  */
-#define GEO_BUFFER_ON    1              /* 1 needs AIN1 biased at about 1.65 V   */
+#define GEO_BUFFER_ON    1              /* 1 needs AIN1 (and AIN3) biased at about 1.65 V */
 #define GEO_VREF_MV      2500u
 #define GEO_NV_NUM       ((int64_t)(2ull * GEO_VREF_MV * 1000000ull / GEO_GAIN))  /* 78 125 000 nV */
 #define GEO_NV_DEN       8388607
+#if GEO_CHANNELS == 2
+#define GEO_MUX_A        ADS_MUX(0, 1)  /* geophone A on AIN0(+) / AIN1(-)        */
+#define GEO_MUX_B        ADS_MUX(2, 3)  /* geophone B on AIN2(+) / AIN3(-)        */
+#define GEO_INPUTS_TEXT  "A = AIN0-AIN1 and B = AIN2-AIN3"
+/* Rate of each conversion. Switching A/B gives about (datasheet Table 14, minus
+ * our SPI time) 7500 -> 1450, 3750 -> 1030, 2000 -> 700, 1000 -> 410 samples/s
+ * per geophone. Higher = noisier per reading. */
+#define GEO_DRATE        ADS_DR_3750
+#define GEO_DRATE_SPS    3750u          /* must match GEO_DRATE                  */
+#define GEO_RATE_SPS     1000u          /* only a first guess: measured at start-up */
+#define CAL_PERIODS      (GEO_DRATE_SPS / 4u)  /* time the CPU clock over 0.25 s  */
+#define RATE_CONV        2048u          /* conversions to measure the rate over  */
+#else
+#define GEO_MUX          ADS_MUX(0, 1)  /* geophone on AIN0(+) / AIN1(-)          */
+#define GEO_INPUTS_TEXT  "AIN0-AIN1"    /* for the file header                   */
+#define GEO_DRATE        ADS_DR_1000
+#define GEO_RATE_SPS     1000u          /* must match GEO_DRATE                  */
+#endif
+#define ADS_SPI_MAX_HZ   1920000u       /* SCLK limit: 7.68 MHz / 4              */
 #endif
 #define GEO_SENS_TEXT    "20.9"         /* SM-24 with 1 kOhm shunt, V/(m/s)      */
 #define LIVE_WITHOUT_CARD 1             /* 1 = stream to the laptop even with no card */
@@ -133,7 +174,10 @@ extern UART_HandleTypeDef LOG_UART;
 
 typedef struct {
     uint32_t idx;      /* sample number (low 32 bits) */
-    int32_t  code;     /* ADC code */
+    int32_t  code;     /* ADC code (geophone A with two) */
+#if GEO_CHANNELS == 2
+    int32_t  code_b;   /* geophone B */
+#endif
 } sample_t;
 
 /* ---- shared with the interrupt ---- */
@@ -144,11 +188,30 @@ static volatile uint32_t g_index;     /* samples taken */
 static volatile uint32_t g_dropped;   /* samples lost (ring full, or missed by the ADC) */
 static volatile uint8_t  g_armed;     /* 1 = samples go into the ring */
 
+#if GEO_CHANNELS == 2
+/* ---- two geophones: what the DRDY interrupt does ---- */
+typedef enum { ADC_OFF, ADC_CALIB, ADC_SWITCH } adc_mode_t;
+static volatile uint8_t  g_mode = ADC_OFF;
+static volatile uint8_t  g_cur;       /* geophone being converted: 0 = A, 1 = B */
+static volatile uint8_t  g_have_a;    /* 1 = g_code_a waits for its B */
+static volatile int32_t  g_code_a;
+static volatile int32_t  g_last_a, g_last_b;      /* latest pair, for the start-up check */
+static volatile uint32_t g_conv;      /* conversions since the switching started */
+static volatile uint32_t g_conv_cyc;  /* cycle counter at the latest DRDY */
+static volatile uint32_t g_late;      /* conversions that took much longer than usual */
+static volatile uint32_t g_late_cyc;  /* "much longer", in CPU cycles (0 = not known yet) */
+static volatile uint32_t g_cal_n, g_cal_first, g_cal_last;
+static uint32_t g_cpu_hz;             /* CPU clock, timed against the ADC crystal */
+static uint32_t g_b_delay_ns;         /* B is converted this long after A */
+static uint32_t st_conv, st_cyc;      /* g_conv and g_conv_cyc at the last status line */
+#endif
+
 /* ---- main loop only ---- */
 typedef enum { ST_NO_ADC, ST_WAIT_CARD, ST_RUN, ST_STOPPED } state_t;
 
 static state_t  state = ST_NO_ADC;
-static uint32_t g_rate = GEO_RATE_SPS;  /* samples/s actually used */
+static uint32_t g_rate = GEO_RATE_SPS;  /* samples/s actually used (per geophone) */
+static uint32_t g_rate_mhz = GEO_RATE_SPS * 1000u;  /* the same in 1/1000 samples/s */
 static int      logging_started;      /* 1 once the first file has been opened */
 #if GEO_ADC == GEO_ADC_ADS1115
 static TIM_HandleTypeDef *g_tim;
@@ -220,17 +283,28 @@ static char *put_uv(char *p, int32_t code)
     return p;
 }
 
-/* "# adc=ADS1115 rate=500 uv_per_code=7.812500" - live_view.py reads this line */
+/* microvolts per code as text with 9 decimals, e.g. "0.009313226" */
+static void uvpc_text(char *b, size_t n)
+{
+    uint64_t fv = (uint64_t)GEO_NV_NUM * 1000000u / (uint64_t)GEO_NV_DEN;   /* femtovolts per code */
+    snprintf(b, n, "%lu.%09lu", (unsigned long)(fv / 1000000000u), (unsigned long)(fv % 1000000000u));
+}
+
+/* "# adc=ADS1256 rate=1034.523 uv_per_code=0.009313226 channels=2"
+ * live_view.py and live_view2.py read this line. rate = samples/s per geophone. */
 static void adc_line(void)
 {
-    uint64_t pv = (uint64_t)GEO_NV_NUM * 1000u / (uint64_t)GEO_NV_DEN;   /* picovolts per code */
-    msg("# adc=%s rate=%lu uv_per_code=%lu.%06lu\r\n", GEO_ADC_NAME, (unsigned long)g_rate,
-        (unsigned long)(pv / 1000000u), (unsigned long)(pv % 1000000u));
+    char u[24];
+    uvpc_text(u, sizeof u);
+    msg("# adc=%s rate=%lu.%03lu uv_per_code=%s channels=%u\r\n", GEO_ADC_NAME,
+        (unsigned long)(g_rate_mhz / 1000u), (unsigned long)(g_rate_mhz % 1000u), u,
+        (unsigned)GEO_CHANNELS);
 }
 
 /* ---------------- interrupt: one sample per period ---------------- */
 
-void Logger_OnSample(int32_t code, uint32_t skipped)
+/* One sample (one A/B pair with two geophones) into the ring. Interrupt context. */
+static void ring_push(int32_t code, int32_t code_b, uint32_t skipped)
 {
     if (!g_armed) return;
     if (skipped) {                           /* the ADC missed some: keep the count right */
@@ -242,12 +316,22 @@ void Logger_OnSample(int32_t code, uint32_t skipped)
         sample_t *s = &ring[h & (RING_N - 1u)];
         s->idx  = g_index;
         s->code = code;
+#if GEO_CHANNELS == 2
+        s->code_b = code_b;
+#else
+        (void)code_b;
+#endif
         __DMB();                             /* sample stored before head moves */
         r_head = h + 1u;
     } else {
         g_dropped++;
     }
     g_index++;
+}
+
+void Logger_OnSample(int32_t code, uint32_t skipped)
+{
+    ring_push(code, 0, skipped);
 }
 
 #if GEO_ADC == GEO_ADC_ADS1115
@@ -268,11 +352,51 @@ void HAL_TIM_PeriodElapsedCallback(TIM_HandleTypeDef *htim)
 
 #else
 
+#if GEO_CHANNELS == 2
+
+/* DRDY: the conversion of geophone g_cur is done. Start the other one, read this one. */
+void Logger_OnDrdy(void)
+{
+    uint32_t now = DWT->CYCCNT;
+    uint8_t mode = g_mode;
+
+    if (mode == ADC_SWITCH) {
+        uint8_t ch = g_cur;
+        int32_t code = ADS1256_SwitchRead(ch ? GEO_MUX_A : GEO_MUX_B);
+        g_cur = (uint8_t)(ch ^ 1u);
+        if (g_late_cyc != 0u && now - g_conv_cyc > g_late_cyc) {
+            g_late++;                            /* this interrupt came late: timing glitch */
+        }
+        g_conv_cyc = now;
+        g_conv++;
+        if (ch == 0u) {
+            g_code_a = code;
+            g_have_a = 1;
+        } else if (g_have_a) {                   /* B completes the pair */
+            int32_t a = g_code_a;
+            g_have_a = 0;
+            g_last_a = a;
+            g_last_b = code;
+            ring_push(a, code, 0);
+        }
+    } else if (mode == ADC_CALIB) {              /* start-up: time the DRDYs */
+        (void)ADS1256_ReadSample();
+        if (g_cal_n == 0u) g_cal_first = now;
+        g_cal_last = now;
+        g_cal_n++;
+    }
+    /* ADC_OFF: the main loop is still setting the ADC up, leave the SPI alone */
+}
+
+#else
+
 void Logger_OnDrdy(void)
 {
     if (!g_armed) return;
     Logger_OnSample(ADS1256_ReadSample(), 0);   /* DRDY is already low: reads at once */
 }
+
+#endif
 
 void HAL_GPIO_EXTI_Callback(uint16_t GPIO_Pin)
 {
@@ -344,7 +468,7 @@ static uint32_t next_session(void)
 static int open_part(void)
 {
     FRESULT r;
-    char h[512];
+    char h[768];                              /* the two-geophone header is ~490 bytes */
     int n;
 
     for (;;) {
@@ -377,6 +501,22 @@ static int open_part(void)
         (unsigned)ADS1115_GetInfo()->addr,
         (unsigned long)session, (unsigned long)part, (unsigned long)PART_SECONDS,
         (unsigned long)GEO_FSR_MV);
+#elif GEO_CHANNELS == 2
+    {
+        char u[24];
+        uvpc_text(u, sizeof u);
+        n = snprintf(h, sizeof h,
+            "sample,codeA,codeB\n"
+            "# 2 x SM-24 geophone, ADS1256 switching between %s: gain %lu, DRATE %lu, input buffer %s, VREF %lu mV\n"
+            "# %lu.%03lu samples/s per geophone (measured against the ADC crystal). B is read half a sample after A: b_delay_us=%lu.%lu\n"
+            "# session %lu, part %lu (new part every %lu s). sample = count since logging started; a jump = lost samples\n"
+            "# uv_per_code=%s (microvolts = code * 2*VREF/gain / 8388607). Ground velocity (m/s) = volts / " GEO_SENS_TEXT "\n",
+            GEO_INPUTS_TEXT, (unsigned long)GEO_GAIN, (unsigned long)GEO_DRATE_SPS,
+            GEO_BUFFER_ON ? "on" : "off", (unsigned long)GEO_VREF_MV,
+            (unsigned long)(g_rate_mhz / 1000u), (unsigned long)(g_rate_mhz % 1000u),
+            (unsigned long)(g_b_delay_ns / 1000u), (unsigned long)((g_b_delay_ns % 1000u) / 100u),
+            (unsigned long)session, (unsigned long)part, (unsigned long)PART_SECONDS, u);
+    }
 #else
     n = snprintf(h, sizeof h,
         "sample,code,microvolts\n"
@@ -456,16 +596,23 @@ static int start_card(void)
 
 /* ---------------- main-loop work ---------------- */
 
-/* one sample to the laptop as ">adc:<code>" */
-static void mirror(int32_t code)
+/* one sample to the laptop as ">adc:<code>", or ">ab:<codeA>,<codeB>" with two geophones */
+static void mirror(const sample_t *s)
 {
 #if UART_MIRROR
+#if GEO_CHANNELS == 2
+    char m[32] = ">ab:";
+    char *q = put_i32(m + 4, s->code);
+    *q++ = ',';
+    q = put_i32(q, s->code_b);
+#else
     char m[20] = ">adc:";
-    char *q = put_i32(m + 5, code);
+    char *q = put_i32(m + 5, s->code);
+#endif
     *q++ = '\n';
     HAL_UART_Transmit(&LOG_UART, (uint8_t *)m, (uint16_t)(q - m), 5);
 #else
-    (void)code;
+    (void)s;
 #endif
 }
 
@@ -478,7 +625,7 @@ static void live_drain(void)
         sample_t s = ring[r_tail & (RING_N - 1u)];
         __DMB();
         r_tail = r_tail + 1u;
-        mirror(s.code);
+        mirror(&s);
     }
 }
 
@@ -501,12 +648,16 @@ static FRESULT drain(void)
         *p++ = ',';
         p = put_i32(p, s.code);
         *p++ = ',';
+#if GEO_CHANNELS == 2
+        p = put_i32(p, s.code_b);
+#else
         p = put_uv(p, s.code);
+#endif
         *p++ = '\n';
         FRESULT r = txt_put(line, (uint32_t)(p - line));
         if (r != FR_OK) return r;
 
-        mirror(s.code);
+        mirror(&s);
         if (++part_rows >= (uint32_t)PART_SECONDS * g_rate) {
             r = next_part();
             if (r != FR_OK) return r;
@@ -699,6 +850,7 @@ void Logger_Init(I2C_HandleTypeDef *ads_i2c, TIM_HandleTypeDef *tick_tim)
     }
 
     g_rate = pick_rate(in);
+    g_rate_mhz = g_rate * 1000u;
     msg("# ADS1115 at 0x%02X, config 0x%04X (expect 0x%04X). One conversion %lu us, I2C %lu us per sample\r\n",
         (unsigned)in->addr, (unsigned)in->config, (unsigned)in->expect,
         (unsigned long)in->conv_us, (unsigned long)in->xfer_us);
@@ -732,19 +884,214 @@ void Logger_Init(I2C_HandleTypeDef *ads_i2c, TIM_HandleTypeDef *tick_tim)
 
 #else
 
+/* SPI clock of the ADS1256's SPI port, from its prescaler */
+static uint32_t spi_hz(SPI_HandleTypeDef *h)
+{
+    int apb2 = (h->Instance == SPI1)
+#ifdef SPI4
+            || (h->Instance == SPI4)
+#endif
+#ifdef SPI5
+            || (h->Instance == SPI5)
+#endif
+            ;
+    uint32_t pclk = apb2 ? HAL_RCC_GetPCLK2Freq() : HAL_RCC_GetPCLK1Freq();
+    return pclk / (2u << ((h->Init.BaudRatePrescaler >> SPI_CR1_BR_Pos) & 7u));
+}
+
+#if GEO_CHANNELS == 2
+
+static void dwt_on(void)
+{
+    CoreDebug->DEMCR |= CoreDebug_DEMCR_TRCENA_Msk;
+    DWT->CTRL |= DWT_CTRL_CYCCNTENA_Msk;
+}
+
+/* g_conv and g_conv_cyc, read together */
+static void conv_snapshot(uint32_t *n, uint32_t *cyc)
+{
+    __disable_irq();
+    *n = g_conv;
+    *cyc = g_conv_cyc;
+    __enable_irq();
+}
+
+/* 1 once g_conv reaches n, 0 if ms ran out first */
+static int wait_conv(uint32_t n, uint32_t ms)
+{
+    uint32_t t0 = HAL_GetTick();
+    while ((int32_t)(g_conv - n) < 0) {
+        if (HAL_GetTick() - t0 > ms) return 0;
+    }
+    return 1;
+}
+
+/* samples/s per geophone, in 1/1000, from dn conversions in dcyc CPU cycles */
+static uint32_t pair_rate_mhz(uint32_t dn, uint32_t dcyc)
+{
+    if (dcyc == 0u) return 0u;
+    return (uint32_t)(((uint64_t)g_cpu_hz * 1000u * dn) / (2ull * dcyc));
+}
+
+/* "-1234 (-11.493 uV)" */
+static void code_text(char *b, int32_t code)
+{
+    char *p = put_i32(b, code);
+    p = strcpy(p, " (") + 2;
+    p = put_uv(p, code);
+    strcpy(p, " uV)");
+}
+
+static void check_reading(const char *name, int32_t code)
+{
+    if (code > 8300000 || code < -8300000) {
+        msg("# geophone %s reads full scale: is it connected, with its 1 kOhm shunt, and its - input biased at 1.65 V?\r\n",
+            name);
+    }
+}
+
+/* Start-up for two geophones. The ADC is converting A non-stop.
+ * 1. Time the CPU clock against the ADC crystal (DRDY every 1/GEO_DRATE_SPS s).
+ * 2. Start switching between A and B on every DRDY.
+ * 3. Measure the conversions per second with that clock.
+ * Returns 1 when the switching runs. */
+static int start_switching(void)
+{
+    dwt_on();
+
+    __disable_irq();
+    g_cal_n = 0;
+    g_mode = ADC_CALIB;
+    __enable_irq();
+    uint32_t t0 = HAL_GetTick();
+    while (g_cal_n < CAL_PERIODS + 1u && HAL_GetTick() - t0 < 1000u) {
+    }
+
+    /* straight on to switching, so no conversion goes unread in between */
+    __disable_irq();
+    uint32_t edges = g_cal_n, first = g_cal_first, last = g_cal_last;
+    if (edges >= CAL_PERIODS + 1u) {
+        g_cur = 0;                          /* the ADC is converting A */
+        g_have_a = 0;
+        g_conv = 0;
+        g_late = 0;
+        g_late_cyc = 0;
+        g_mode = ADC_SWITCH;
+    } else {
+        g_mode = ADC_OFF;
+    }
+    __enable_irq();
+
+    if (edges < CAL_PERIODS + 1u) {
+        msg("# only %lu DRDY interrupts in 1 s (expect %lu): ADS_DRDY must be GPIO_EXTI, falling edge, with its EXTI line ticked in NVIC\r\n",
+            (unsigned long)edges, (unsigned long)GEO_DRATE_SPS);
+        return 0;
+    }
+    uint32_t periods = edges - 1u;
+    uint64_t hz = ((uint64_t)(last - first) * GEO_DRATE_SPS + periods / 2u) / periods;
+    if (hz < SystemCoreClock / 10u * 9u || hz > SystemCoreClock / 10u * 11u) {
+        msg("# CPU clock timed against the ADC crystal: %lu Hz, too far from %lu (noisy DRDY wire?). Using %lu\r\n",
+            (unsigned long)hz, (unsigned long)SystemCoreClock, (unsigned long)SystemCoreClock);
+        g_cpu_hz = SystemCoreClock;
+    } else {
+        g_cpu_hz = (uint32_t)hz;
+        msg("# CPU clock %lu Hz, timed against the ADC crystal (nominal %lu)\r\n",
+            (unsigned long)g_cpu_hz, (unsigned long)SystemCoreClock);
+    }
+
+    uint32_t n0, c0, n1, c1;
+    if (!wait_conv(64u, 200u)) {
+        msg("# the ADC stopped when switching to geophone B (%lu conversions): check SPI1 and DRDY, then press RESET\r\n",
+            (unsigned long)g_conv);
+        g_mode = ADC_OFF;
+        return 0;
+    }
+    conv_snapshot(&n0, &c0);
+    if (!wait_conv(n0 + RATE_CONV, 3000u)) {
+        msg("# switching between A and B stalled after %lu conversions: press RESET\r\n",
+            (unsigned long)g_conv);
+        g_mode = ADC_OFF;
+        return 0;
+    }
+    conv_snapshot(&n1, &c1);
+
+    uint32_t period = (c1 - c0) / (n1 - n0);         /* CPU cycles per conversion */
+    uint32_t mhz = pair_rate_mhz(n1 - n0, c1 - c0);
+    if (mhz < 100000u || mhz > 5000000u) {
+        msg("# measured %lu.%03lu samples/s per geophone does not look right: the headers will say %lu\r\n",
+            (unsigned long)(mhz / 1000u), (unsigned long)(mhz % 1000u), (unsigned long)GEO_RATE_SPS);
+        mhz = GEO_RATE_SPS * 1000u;
+        period = SystemCoreClock / (2u * GEO_RATE_SPS);
+    }
+    g_late_cyc = period + period / 2u;
+    g_rate_mhz = mhz;
+    g_rate = (mhz + 500u) / 1000u;
+    g_b_delay_ns = (uint32_t)(((uint64_t)period * 1000000000ull) / g_cpu_hz);
+    st_conv = n1;
+    st_cyc = c1;
+
+    msg("# switching A/B: %lu.%03lu samples/s per geophone; B is read %lu.%lu us after A\r\n",
+        (unsigned long)(mhz / 1000u), (unsigned long)(mhz % 1000u),
+        (unsigned long)(g_b_delay_ns / 1000u), (unsigned long)((g_b_delay_ns % 1000u) / 100u));
+
+    char ta[40], tb[40];
+    int32_t a = g_last_a, b = g_last_b;
+    code_text(ta, a);
+    code_text(tb, b);
+    msg("# latest reading: A %s, B %s\r\n", ta, tb);
+    check_reading("A", a);
+    check_reading("B", b);
+    return 1;
+}
+
+/* the rate since the last call, for the status line; 0 = no conversions at all */
+static uint32_t status_rate(void)
+{
+    uint32_t n, c;
+    conv_snapshot(&n, &c);
+    uint32_t r = (n != st_conv) ? pair_rate_mhz(n - st_conv, c - st_cyc) : 0u;
+    st_conv = n;
+    st_cyc = c;
+    return r;
+}
+
+#endif
+
 void Logger_Init(SPI_HandleTypeDef *ads_spi)
 {
     g_armed = 0;
+#if GEO_CHANNELS == 2
+    g_mode = ADC_OFF;
+    int r = ADS1256_Init(ads_spi, GEO_MUX_A, GEO_PGA, GEO_DRATE, GEO_BUFFER_ON);
+#else
     int r = ADS1256_Init(ads_spi, GEO_MUX, GEO_PGA, GEO_DRATE, GEO_BUFFER_ON);
+#endif
     uint8_t st = ADS1256_ReadStatus();
+    uint32_t sclk = spi_hz(ads_spi);
 
-    msg("\r\n# geophone SD logger. ADS1256 init=%d chip_id=%u (expect init=0, id=3)\r\n",
-        r, (unsigned)(st >> 4));
+    msg("\r\n# geophone SD logger, %u geophone%s. ADS1256 init=%d chip_id=%u (expect init=0, id=3)\r\n",
+        (unsigned)GEO_CHANNELS, GEO_CHANNELS == 2 ? "s" : "", r, (unsigned)(st >> 4));
+    if (sclk > ADS_SPI_MAX_HZ) {
+        msg("# SPI to the ADS1256 runs at %lu kHz, above its %lu kHz limit: set the SPI1 prescaler to 64 in CubeMX\r\n",
+            (unsigned long)(sclk / 1000u), (unsigned long)(ADS_SPI_MAX_HZ / 1000u));
+    }
+#if GEO_CHANNELS == 2
+    else if (sclk < 1000000u) {
+        msg("# SPI to the ADS1256 runs at %lu kHz: the SPI1 prescaler 64 (1312 kHz) gives a higher sample rate\r\n",
+            (unsigned long)(sclk / 1000u));
+    }
+#endif
     if (r != 0 || (st >> 4) != 3) {
         msg("# ADC not responding: check wiring and 5 V, then press RESET\r\n");
         state = ST_NO_ADC;
         return;
     }
+#if GEO_CHANNELS == 2
+    if (!start_switching()) {
+        state = ST_NO_ADC;
+        return;
+    }
+#endif
     adc_line();
     adc_ready();
 }
@@ -771,6 +1118,11 @@ void Logger_Task(void)
 #endif
             if (now - t_status >= STATUS_MS) {
                 t_status = now;
+#if GEO_CHANNELS == 2
+                if (status_rate() == 0u) {
+                    msg("# the ADC stopped converting: check its 5 V supply and the DRDY wire, then press RESET\r\n");
+                }
+#endif
                 adc_line();
             }
         }
@@ -783,12 +1135,18 @@ void Logger_Task(void)
         if (start_card()) {
             state = ST_RUN;
             t_sync = t_status = now;
+#if GEO_CHANNELS == 2
+            (void)status_rate();              /* the status rate counts from here */
+#endif
             if (!logging_started) {           /* first file: count from sample 0 */
                 logging_started = 1;
                 __disable_irq();
                 r_tail = r_head;              /* drop what was only streamed */
                 g_index = 0;
                 g_dropped = 0;
+#if GEO_CHANNELS == 2
+                g_have_a = 0;                 /* row 0 = a fresh A/B pair */
+#endif
                 g_armed = 1;
                 __enable_irq();
                 idx_hi = 0;
@@ -820,6 +1178,17 @@ void Logger_Task(void)
             msg("# %s  rows=%lu  lost=%lu  i2c_errors=%lu\r\n", path,
                 (unsigned long)part_rows, (unsigned long)g_dropped,
                 (unsigned long)ADS1115_Errors());
+#elif GEO_CHANNELS == 2
+            {
+                uint32_t rr = status_rate();
+                msg("# %s  rows=%lu  lost=%lu  rate=%lu.%02lu  late=%lu\r\n", path,
+                    (unsigned long)part_rows, (unsigned long)g_dropped,
+                    (unsigned long)(rr / 1000u), (unsigned long)((rr % 1000u) / 10u),
+                    (unsigned long)g_late);
+                if (rr == 0u) {
+                    msg("# the ADC stopped converting: check its 5 V supply and the DRDY wire, then press RESET\r\n");
+                }
+            }
 #else
             msg("# %s  rows=%lu  lost=%lu\r\n", path,
                 (unsigned long)part_rows, (unsigned long)g_dropped);

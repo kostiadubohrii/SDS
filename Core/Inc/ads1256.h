@@ -83,4 +83,11 @@ int32_t ADS1256_ReadSample(void);
 /* Change input pair without re-initialising (SYNC + WAKEUP restarts conversion). */
 void    ADS1256_SetMux(uint8_t mux);
 
+/* Switching between input pairs (datasheet "Cycling the ADS1256 Input Multiplexer").
+ * Call it as soon as DRDY falls (from the DRDY interrupt). It points the ADC at
+ * next_mux and restarts it (WREG MUX, SYNC, WAKEUP), then reads and returns the
+ * conversion that just finished, which is still from the previous inputs.
+ * The next DRDY comes when the conversion of next_mux is fully settled. */
+int32_t ADS1256_SwitchRead(uint8_t next_mux);
+
 #endif /* ADS1256_H */

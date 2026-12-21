@@ -18,14 +18,14 @@ What it does, in order:
      ("soft threshold", Donoho-Johnstone). A6 (0-8 Hz drift) is dropped.
      It is done for 32 shifted copies of the signal and averaged
      ("cycle spinning"), which avoids the small ripples plain wavelet denoising leaves.
-  3. writes  <folder>/denoised/<same name>.CSV  (columns sample,microvolts), so the
-     labelling and training scripts can read it, plus a before/after picture.
+  3. writes  <folder>/denoised/<same name>.CSV  (columns sample,microvolts; for a
+     two-geophone file sample,uvA,uvB), so the labelling and training scripts can
+     read it, plus a before/after picture (one per geophone).
 
 Only numpy, scipy, pandas and matplotlib are needed (no PyWavelets).
 """
 import argparse
 import os
-import re
 import sys
 
 import matplotlib
@@ -33,23 +33,11 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import numpy as np
-import pandas as pd
 from scipy import signal
 
+import steplib
+
 FS = 1000.0                 # set from each file's header in run()
-
-
-def read_rate(path, default=1000.0):
-    """Sample rate from the '#' header lines ('... 500 samples/s ...'); 1000 if not given."""
-    with open(path, "r", errors="replace") as f:
-        for _ in range(20):
-            line = f.readline()
-            if not line:
-                break
-            m = re.search(r"(\d+(?:\.\d+)?)\s*samples/s", line) if line.startswith("#") else None
-            if m:
-                return float(m.group(1))
-    return default
 
 
 def auto_levels(fs):
@@ -161,29 +149,13 @@ def denoise(x, levels=6, k=1.0, shifts=32, keep_low=False, block=65536, pad=2048
 
 
 # ------------------------------------------------------------------ main
-def run(path, args):
-    global FS
-    FS = read_rate(path)
-    levels = args.levels or auto_levels(FS)
-    d = pd.read_csv(path, comment="#")
-    samp = d["sample"].to_numpy()
-    raw = d["microvolts"].to_numpy(float)
-    t = samp / FS
+def denoise_one(raw, args, levels, name):
+    """Notch + wavelet-denoise one geophone's signal. Prints what it did.
+    Returns (x = raw minus its median, y = denoised, tones)."""
     x = raw - np.median(raw)
-
     tones = [] if args.no_notch else find_tones(x)
     xn = notch(x, tones) if tones else x
     y, (sig, lam) = denoise(xn, levels, args.k, args.shifts, args.keep_low)
-
-    out_dir = os.path.join(os.path.dirname(path) or ".", "denoised")
-    os.makedirs(out_dir, exist_ok=True)
-    out = os.path.join(out_dir, os.path.basename(path))
-    with open(out, "w", newline="") as f:
-        f.write("sample,microvolts\n")
-        low = f"below {FS / 2 ** (levels + 1):.0f} Hz removed"
-        f.write(f"# wavelet denoised from {os.path.basename(path)} at {FS:g} samples/s: notch {[round(a, 1) for a, _ in tones]} Hz, "
-                f"db4, {levels} levels, k={args.k}, {'low band kept' if args.keep_low else low}\n")
-        np.savetxt(f, np.column_stack([samp, np.round(y, 3)]), fmt=["%d", "%.3f"], delimiter=",")
 
     # how much background was removed: the quietest 20 % of 1 s windows
     w = int(FS)
@@ -193,15 +165,17 @@ def run(path, args):
         quiet = np.argsort(rms_raw)[:max(1, nw // 5)]
         bg_raw = np.sqrt(np.mean([np.var(x[i * w:(i + 1) * w]) for i in quiet]))
         bg_new = np.sqrt(np.mean([np.var(y[i * w:(i + 1) * w]) for i in quiet]))
-        print(f"{os.path.basename(path)}: background {bg_raw:.1f} -> {bg_new:.1f} µV RMS "
+        print(f"{name}: background {bg_raw:.1f} -> {bg_new:.1f} µV RMS "
               f"({20 * np.log10(bg_raw / max(bg_new, 1e-9)):.1f} dB quieter)")
     if tones:
         print("  hum lines notched (Hz): " + ", ".join(f"{f0:.1f}" for f0, _ in tones))
     bands = [f"{FS / 2 ** (j + 2):.0f}-{FS / 2 ** (j + 1):.0f}" for j in range(len(sig))]
     print("  background in each band before denoising (µV RMS): " + ", ".join(
         f"{bands[j]} Hz {s / 2 ** ((j + 1) / 2):.0f}" for j, s in enumerate(sig)))
-    print(f"  saved {out}")
+    return x, y, tones
 
+
+def picture(t, x, y, title, png):
     fig, ax = plt.subplots(3, 1, figsize=(15, 8), sharex=True)
     ax[0].plot(t, x, lw=0.4, color="grey")
     ax[0].set_ylabel("raw (µV)")
@@ -213,10 +187,47 @@ def run(path, args):
     ax[2].set_ylim(0, min(250, FS / 2))
     ax[2].set_ylabel("Hz (denoised)")
     ax[2].set_xlabel("time (s)")
-    fig.suptitle(f"{os.path.basename(path)} - wavelet denoising (db4, {levels} levels, k={args.k}, {FS:g} samples/s)")
+    fig.suptitle(title)
     plt.tight_layout()
-    plt.savefig(os.path.splitext(out)[0] + "_denoise.png", dpi=110)
+    plt.savefig(png, dpi=110)
     plt.close(fig)
+
+
+def run(path, args):
+    global FS
+    t, raw_a, raw_b, info = steplib.load_both(path)
+    FS = info["rate"]
+    levels = args.levels or auto_levels(FS)
+    samp = np.rint(t * FS).astype(np.int64)
+    two = raw_b is not None
+    base = os.path.basename(path)
+
+    out_dir = os.path.join(os.path.dirname(path) or ".", "denoised")
+    os.makedirs(out_dir, exist_ok=True)
+    out = os.path.join(out_dir, base)
+    stem = os.path.splitext(out)[0]
+    title = f"wavelet denoising (db4, {levels} levels, k={args.k}, {FS:g} samples/s)"
+
+    results = []
+    for g, raw in (("A", raw_a), ("B", raw_b)) if two else (("A", raw_a),):
+        x, y, tones = denoise_one(raw, args, levels, f"{base} geophone {g}" if two else base)
+        results.append((g, y, tones))
+        png = f"{stem}_{g}_denoise.png" if two else f"{stem}_denoise.png"
+        tt = t + info["b_delay_s"] if g == "B" else t
+        picture(tt, x, y, f"{base}{' geophone ' + g if two else ''} - {title}", png)
+
+    low = f"below {FS / 2 ** (levels + 1):.0f} Hz removed"
+    notched = "; ".join(f"{g} {[round(a, 1) for a, _ in tones]}" for g, _, tones in results) if two \
+        else f"{[round(a, 1) for a, _ in results[0][2]]}"
+    with open(out, "w", newline="") as f:
+        f.write("sample,uvA,uvB\n" if two else "sample,microvolts\n")
+        f.write(f"# wavelet denoised from {base} at {FS:g} samples/s: notch {notched} Hz, "
+                f"db4, {levels} levels, k={args.k}, {'low band kept' if args.keep_low else low}\n")
+        if two:
+            f.write(f"# B is read half a sample after A: b_delay_us={info['b_delay_s'] * 1e6:.1f}\n")
+        cols = [samp] + [np.round(y, 3) for _, y, _ in results]
+        np.savetxt(f, np.column_stack(cols), fmt=["%d"] + ["%.3f"] * len(results), delimiter=",")
+    print(f"  saved {out}")
 
 
 def main():

@@ -5,6 +5,8 @@ live_view.py - live plot of the geophone logger, for the demo.
 The logger sends one line per sample, ">adc:<code>", and every few seconds
 "# adc=ADS1115 rate=500 uv_per_code=7.812500". This script uses that line to
 turn codes into microvolts, so it works with the ADS1115 and the ADS1256.
+From the two-geophone logger (">ab:<codeA>,<codeB>") it shows geophone A, or B
+with --geophone B; live_view2.py shows both.
 
     python live_view.py                       finds the ST-LINK port by itself
     python live_view.py COM5                  Windows (Device Manager > Ports)
@@ -22,6 +24,7 @@ Needs: pip install pyserial numpy scipy matplotlib
 """
 import argparse
 import collections
+import os
 import re
 import sys
 import threading
@@ -39,10 +42,11 @@ TEAL, SLATE, RUST, GREY = "#0089AD", "#34495E", "#D06F1C", "#8A939C"
 class Stream:
     """Samples from a reader thread; the plot takes them in batches."""
 
-    def __init__(self, adc, rate, uv_per_code):
+    def __init__(self, adc, rate, uv_per_code, geophone="A"):
         self.lock = threading.Lock()
         self.new = []
         self.adc, self.rate, self.uvpc = adc, rate, uv_per_code
+        self.pick = 1 if geophone.upper() == "B" else 0   # which of ">ab:A,B" to show
         self.got_adc_line = False
         self.said = {}                                 # message -> when it was last printed
         self.stop = threading.Event()
@@ -63,6 +67,11 @@ class Stream:
                 self.push([int(line[5:])])
             except ValueError:
                 pass                                   # half a line at start-up
+        elif line.startswith(">ab:"):                  # two-geophone logger
+            try:
+                self.push([int(line[4:].split(",")[self.pick])])
+            except (ValueError, IndexError):
+                pass
         elif line.startswith("#"):
             m = ADC_LINE.search(line)
             if m:
@@ -87,7 +96,8 @@ def find_port():
         if p.vid == 0x0483 or "stlink" in text or "stmicro" in text:
             return p.device
     seen = "".join(f"\n  {p.device}: {p.description}" for p in ports) or " none"
-    sys.exit("No ST-LINK port found. Give the port, e.g. python live_view.py COM5. Ports seen:" + seen)
+    me = os.path.basename(sys.argv[0]) or "live_view.py"
+    sys.exit(f"No ST-LINK port found. Give the port, e.g. python {me} COM5. Ports seen:" + seen)
 
 
 def serial_reader(st, port, baud):
@@ -151,13 +161,16 @@ def roll(buf, new):
 
 
 class Processor:
-    """Band-pass, envelope and a simple step detector, sample by sample."""
+    """Band-pass, envelope and a simple step detector, sample by sample.
+    notch = mains frequency to notch out first (Hz, Q 30 as in steplib), or None."""
 
-    def __init__(self, rate, uvpc, band, sens, seconds, k_bg):
+    def __init__(self, rate, uvpc, band, sens, seconds, k_bg, notch=None):
         self.rate, self.uvpc, self.sens, self.k_bg = rate, uvpc, sens, k_bg
         hi = min(band[1], 0.45 * rate)
         self.sos = signal.butter(4, [band[0], hi], btype="bandpass", fs=rate, output="sos")
         self.zi = None
+        self.notch = signal.iirnotch(notch, 30.0, fs=rate) if notch else None
+        self.nzi = None
         a = 1.0 - np.exp(-1.0 / (rate * 0.03))         # 30 ms envelope smoothing
         self.eb, self.ea, self.ezi = [a], [1.0, a - 1.0], np.zeros(1)
         n = int(seconds * rate)
@@ -175,9 +188,15 @@ class Processor:
         if not codes:
             return
         x = np.asarray(codes, float) * self.uvpc       # microvolts
+        y = x
+        if self.notch is not None:
+            nb, na = self.notch
+            if self.nzi is None:
+                self.nzi = signal.lfilter_zi(nb, na) * x[0]
+            y, self.nzi = signal.lfilter(nb, na, x, zi=self.nzi)
         if self.zi is None:                            # start settled, no jump at switch-on
-            self.zi = signal.sosfilt_zi(self.sos) * x[0]
-        v, self.zi = signal.sosfilt(self.sos, x, zi=self.zi)
+            self.zi = signal.sosfilt_zi(self.sos) * y[0]
+        v, self.zi = signal.sosfilt(self.sos, y, zi=self.zi)
         v = v / self.sens                              # uV / (V per m/s) = um/s
         e, self.ezi = signal.lfilter(self.eb, self.ea, np.abs(v), zi=self.ezi)
         for buf, new in ((self.raw, x), (self.vel, v), (self.env, e), (self.hist, e)):
@@ -247,6 +266,8 @@ def main():
     p.add_argument("--demo", action="store_true", help="simulated walker, no hardware needed")
     p.add_argument("--adc", choices=sorted(ADC_DEFAULTS), default="ADS1115",
                    help="ADC to assume until the logger's '# adc=' line arrives (default ADS1115)")
+    p.add_argument("--geophone", choices=("A", "B"), default="A",
+                   help="which geophone to show from the two-geophone logger (default A)")
     p.add_argument("--seconds", type=float, default=6.0, help="width of the window (s)")
     p.add_argument("--band", type=float, nargs=2, default=(10.0, 100.0), metavar=("LO", "HI"))
     p.add_argument("--sens", type=float, default=20.9, help="geophone with shunt, V per m/s")
@@ -263,7 +284,7 @@ def main():
     from matplotlib.animation import FuncAnimation
 
     rate, uvpc = ADC_DEFAULTS[args.adc]
-    st = Stream(args.adc, rate, uvpc)
+    st = Stream(args.adc, rate, uvpc, args.geophone)
     if args.demo:
         source = "demo: simulated walker"
         reader = threading.Thread(target=demo_reader, args=(st,), daemon=True)

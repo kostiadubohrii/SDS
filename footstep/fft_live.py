@@ -2,6 +2,8 @@
 
 Reads the same serial stream as plot_geophone.py: one ADC code per line,
 plain "1234" or Teleplot ">adc:1234"; lines starting with '#' are status lines.
+From the two-geophone logger (">ab:A,B") it shows geophone A: pass --fs with the
+rate the logger prints ("# adc=... rate=1034.523"), not the default 1000.
 
 Install:  pip install pyserial numpy matplotlib
 Run:      python fft_live.py COM3
@@ -134,7 +136,7 @@ def read_serial():
             st["init"] = s.decode(errors="replace").lstrip("# ")
             continue
         if s.startswith(b">"):
-            s = s.rsplit(b":", 1)[-1]
+            s = s.rsplit(b":", 1)[-1].split(b",")[0]   # ">ab:A,B" (two geophones): A
         try:
             buf.append(int(s))
         except ValueError:

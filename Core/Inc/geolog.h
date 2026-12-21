@@ -1,6 +1,7 @@
 /*
- * geolog.h - log one SM-24 geophone to CSV files on a microSD card
- * ADC: ADS1115 (16-bit, I2C, DFRobot board) or ADS1256 (24-bit, SPI). Pick it below.
+ * geolog.h - log SM-24 geophones to CSV files on a microSD card
+ * ADC: ADS1256 (24-bit, SPI) with one or two geophones, or ADS1115 (16-bit, I2C,
+ * DFRobot board) with one. Pick them below.
  * See geolog.c for what it does and the CubeMX changes it needs.
  */
 #ifndef GEOLOG_H
@@ -14,6 +15,21 @@
 /* ===== which ADC is wired up ===== */
 #ifndef GEO_ADC
 #define GEO_ADC  GEO_ADC_ADS1256
+#endif
+
+/* ===== how many geophones (ADS1256 only; the ADS1115 always logs one) =====
+ * 2 = geophone A on AIN0-AIN1 and geophone B on AIN2-AIN3. The ADC switches
+ *     between them, about 1030 samples/s each; CSV rows "sample,codeA,codeB".
+ * 1 = geophone A only, 1000 samples/s; CSV rows "sample,code,microvolts" as before. */
+#ifndef GEO_CHANNELS
+#define GEO_CHANNELS  2
+#endif
+#if GEO_ADC == GEO_ADC_ADS1115
+#undef  GEO_CHANNELS
+#define GEO_CHANNELS  1
+#endif
+#if GEO_CHANNELS != 1 && GEO_CHANNELS != 2
+#error "GEO_CHANNELS must be 1 or 2"
 #endif
 
 #if GEO_ADC == GEO_ADC_ADS1115

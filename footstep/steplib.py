@@ -29,34 +29,97 @@ BANDS = [(5, 15), (15, 30), (30, 45), (45, 60), (60, 80), (80, 120), (120, 250)]
 
 
 # ---------------------------------------------------------------- loading
+# File formats (the '#' lines describe the recording):
+#   one geophone  : sample,code,microvolts           "... 1000 samples/s ..."
+#   two geophones : sample,codeA,codeB               "... 1034.523 samples/s per geophone ...
+#                                                     b_delay_us=483.3 ... uv_per_code=0.009313226"
+#   denoised      : sample,microvolts  or  sample,uvA,uvB   (wavelet_denoise.py)
 _RATE = re.compile(r"(\d+(?:\.\d+)?)\s*samples/s")
+_UVPC = re.compile(r"uv_per_code=(\d+(?:\.\d+)?)")
+_BDELAY = re.compile(r"b_delay_us=(\d+(?:\.\d+)?)")
 
 
-def read_rate(path, default=1000.0):
-    """Sample rate from the '#' header lines ('... 500 samples/s ...'): 1000 for
-    ADS1256 files, 500 for ADS1115 ones. Files that do not say are taken as 1000."""
+def read_header(path, default_rate=1000.0):
+    """What the file's first lines say, as a dict:
+    rate        samples/s (per geophone); default_rate if the file does not say
+    uv_per_code microvolts per ADC code, or None if not given
+    b_delay_s   how long after A geophone B was read (0 for one geophone)
+    columns     column names
+    geophones   ("A",) or ("A", "B")"""
+    info = {"rate": None, "uv_per_code": None, "b_delay_s": 0.0, "columns": []}
     with open(path, "r", errors="replace") as f:
-        for _ in range(20):
+        for _ in range(30):
             line = f.readline()
             if not line:
                 break
             if line.startswith("#"):
                 m = _RATE.search(line)
+                if m and info["rate"] is None:
+                    info["rate"] = float(m.group(1))
+                m = _UVPC.search(line)
                 if m:
-                    return float(m.group(1))
-    return default
+                    info["uv_per_code"] = float(m.group(1))
+                m = _BDELAY.search(line)
+                if m:
+                    info["b_delay_s"] = float(m.group(1)) / 1e6
+            elif not info["columns"] and line.strip():
+                info["columns"] = [c.strip() for c in line.strip().split(",")]
+    if info["rate"] is None:
+        info["rate"] = default_rate
+    cols = info["columns"]
+    info["geophones"] = ("A", "B") if ("codeB" in cols or "uvB" in cols) else ("A",)
+    return info
 
 
-def load_csv(path):
-    """Read a logger CSV. Returns (t seconds, microvolts). Uses the sample column,
-    so lost samples (a jump in 'sample') keep the right timing. Also sets FS
-    (the sample rate) from the file, so every filter below uses the right rate."""
+def read_rate(path, default=1000.0):
+    """Sample rate from the '#' header lines ('... 500 samples/s ...'): 1000 for
+    one-geophone ADS1256 files, 500 for ADS1115 ones, about 1030 per geophone for
+    two-geophone files. Files that do not say are taken as 1000."""
+    return read_header(path, default)["rate"]
+
+
+def _microvolts(d, info, geophone, path):
+    """One geophone's signal in microvolts, from whichever columns the file has."""
+    g = geophone.upper()
+    if f"uv{g}" in d:
+        return d[f"uv{g}"].to_numpy(dtype=float)
+    if f"code{g}" in d or (g == "A" and "code" in d and "microvolts" not in d):
+        if info["uv_per_code"] is None:
+            raise ValueError(f"{path}: no 'uv_per_code=' in the header, cannot turn codes into microvolts")
+        col = f"code{g}" if f"code{g}" in d else "code"
+        return d[col].to_numpy(dtype=float) * info["uv_per_code"]
+    if g == "A" and "microvolts" in d:
+        return d["microvolts"].to_numpy(dtype=float)
+    raise ValueError(f"{path} has no geophone {g} (columns: {', '.join(d.columns)})")
+
+
+def load_csv(path, geophone="A"):
+    """Read a logger CSV. Returns (t seconds, microvolts) of one geophone: "A", or "B"
+    in a two-geophone file. Uses the sample column, so lost samples (a jump in
+    'sample') keep the right timing; B's times include its half-sample delay.
+    Also sets FS (the sample rate) from the file, so every filter below uses the right rate."""
     global FS
-    FS = read_rate(path)
+    info = read_header(path)
+    FS = info["rate"]
     d = pd.read_csv(path, comment="#")
     t = d["sample"].to_numpy(dtype=float) / FS
-    x = d["microvolts"].to_numpy(dtype=float)
+    x = _microvolts(d, info, geophone, path)
+    if geophone.upper() == "B":
+        t = t + info["b_delay_s"]
     return t, x
+
+
+def load_both(path):
+    """Both geophones of a file: (t, uv_a, uv_b, info). t = A's sample times; B was
+    read info["b_delay_s"] later. uv_b is None for a one-geophone file. Sets FS."""
+    global FS
+    info = read_header(path)
+    FS = info["rate"]
+    d = pd.read_csv(path, comment="#")
+    t = d["sample"].to_numpy(dtype=float) / FS
+    xa = _microvolts(d, info, "A", path)
+    xb = _microvolts(d, info, "B", path) if "B" in info["geophones"] else None
+    return t, xa, xb, info
 
 
 def labels_path(csv_path):
@@ -113,9 +176,9 @@ def candidates(env, bg):
     return pk[(pk >= edge) & (pk < len(env) - edge)]
 
 
-def prepare(csv_path):
-    """Load a file and run the shared processing. Returns a dict."""
-    t, x = load_csv(csv_path)
+def prepare(csv_path, geophone="A"):
+    """Load one geophone of a file and run the shared processing. Returns a dict."""
+    t, x = load_csv(csv_path, geophone)
     y = bandpass(x)
     env = envelope(y)
     bg = background(env)

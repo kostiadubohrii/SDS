@@ -155,3 +155,31 @@ int32_t ADS1256_ReadSample(void)
     }
     return v;
 }
+
+int32_t ADS1256_SwitchRead(uint8_t next_mux)
+{
+    uint8_t w[3] = { (uint8_t)(ADS_CMD_WREG | ADS_REG_MUX), 0x00, next_mux };
+    uint8_t tx[3] = { 0x00, 0x00, 0x00 };
+    uint8_t rx[3] = { 0x00, 0x00, 0x00 };
+    int32_t v;
+
+    CS_LOW();
+    delay_us(1);
+    HAL_SPI_Transmit(ads_spi, w, 3, 10);   /* MUX = the next input pair */
+    delay_us(1);                           /* t11 after WREG: 4 tCLKIN */
+    spi_tx(ADS_CMD_SYNC);
+    delay_us(4);                           /* t11 after SYNC: 24 tCLKIN = 3.1 us */
+    spi_tx(ADS_CMD_WAKEUP);                /* the next pair's conversion starts here */
+    delay_us(1);
+    spi_tx(ADS_CMD_RDATA);                 /* the conversion that just finished */
+    delay_us(8);                           /* t6 */
+    HAL_SPI_TransmitReceive(ads_spi, tx, rx, 3, 10);
+    delay_us(1);
+    CS_HIGH();
+
+    v = ((int32_t)rx[0] << 16) | ((int32_t)rx[1] << 8) | (int32_t)rx[2];
+    if (v & 0x800000) {
+        v -= 0x1000000;
+    }
+    return v;
+}
