@@ -1,0 +1,4 @@
+sample,code,microvolts
+# SM-24 geophone, ADS1256 AIN0-AIN1, gain 64, 1000 samples/s, input buffer on, VREF 2500 mV
+# session 42, part 0 (new part every 3600 s). sample = count since logging started; a jump = lost samples
+# microvolts = code * 2*VREF/gain / 8388607. Ground velocity (m/s) = volts / 20.9
