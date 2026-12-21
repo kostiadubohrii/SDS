@@ -29,3 +29,6 @@ Desktop.ini
 *~
 *.swp
 .vscode/
+
+# Generated local preview of README.md
+docs/README_preview.html
